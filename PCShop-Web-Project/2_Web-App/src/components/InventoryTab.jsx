@@ -11,7 +11,8 @@ import {
   FolderPlus,
   RotateCcw,
   Camera,
-  Image as ImageIcon
+  Image as ImageIcon,
+  PackageCheck
 } from "lucide-react";
 import { db, storage } from "../firebase";
 
@@ -27,7 +28,20 @@ const DEFAULT_CATEGORIES = [
   "Egyéb"
 ];
 
-const STATUSES = ["Készleten", "Beépítve", "Eladva"];
+const STATUSES = ["Készleten", "Úton", "Beépítve", "Eladva"];
+
+function normalizePartStatus(part) {
+  if (part?.status === "Eladva") return "Eladva";
+  if (part?.status === "Beépítve") return "Beépítve";
+  if (
+    part?.status === "Úton" ||
+    part?.arrived === false ||
+    part?.isArrived === false
+  ) {
+    return "Úton";
+  }
+  return part?.status || "Készleten";
+}
 
 function createPhotoSlot() {
   return {
@@ -160,6 +174,7 @@ export default function InventoryTab({ parts = [], userEmail }) {
   const [category, setCategory] = useState("Videókártya");
   const [serialNumber, setSerialNumber] = useState("");
   const [purchasePrice, setPurchasePrice] = useState("");
+  const [isOnTheWay, setIsOnTheWay] = useState(false);
   const [paidWithOwnCard, setPaidWithOwnCard] = useState(false);
   const [invoiceFile, setInvoiceFile] = useState(null);
   const [newFormPhotoSlots, setNewFormPhotoSlots] = useState([createPhotoSlot()]);
@@ -182,11 +197,14 @@ export default function InventoryTab({ parts = [], userEmail }) {
   const [savingEdit, setSavingEdit] = useState(false);
 
   // Szűrők és kereső
-  const [statusFilter, setStatusFilter] = useState("active");
+  const [statusFilter, setStatusFilter] = useState("active"); // "active" | "Készleten" | "Úton" | "Beépítve" | "Eladva" | "all"
   const [categoryFilter, setCategoryFilter] = useState("all");
   const [search, setSearch] = useState("");
 
-  // Eladás, Eladás visszavonása és Törlés modálok
+  // Érkeztetés, Eladás, Eladás visszavonása és Törlés modálok
+  const [arriveTargetPart, setArriveTargetPart] = useState(null);
+  const [arrivingPart, setArrivingPart] = useState(false);
+
   const [sellTargetPart, setSellTargetPart] = useState(null);
   const [sellPartPrice, setSellPartPrice] = useState("");
   const [sellModalError, setSellModalError] = useState("");
@@ -198,11 +216,16 @@ export default function InventoryTab({ parts = [], userEmail }) {
   const [deleteTargetPart, setDeleteTargetPart] = useState(null);
   const [deletingPartId, setDeletingPartId] = useState(null);
 
+  const onTheWayCount = useMemo(
+    () => (parts || []).filter((p) => normalizePartStatus(p) === "Úton").length,
+    [parts]
+  );
+
   const filteredParts = useMemo(() => {
     const q = search.trim().toLowerCase();
     return (parts || [])
       .filter((p) => {
-        const st = p.status || "Készleten";
+        const st = normalizePartStatus(p);
         if (statusFilter === "active") return st === "Készleten";
         if (statusFilter === "all") return true;
         return st === statusFilter;
@@ -239,6 +262,7 @@ export default function InventoryTab({ parts = [], userEmail }) {
     setCategory(categories[0] || "Videókártya");
     setSerialNumber("");
     setPurchasePrice("");
+    setIsOnTheWay(false);
     setPaidWithOwnCard(false);
     setInvoiceFile(null);
     setNewFormPhotoSlots([createPhotoSlot()]);
@@ -285,13 +309,16 @@ export default function InventoryTab({ parts = [], userEmail }) {
 
       const uploadedPhotos = await uploadPhotoSlots(newFormPhotoSlots, "part_photos");
       const photoUrls = uploadedPhotos.map((p) => p.url);
+      const initialStatus = isOnTheWay ? "Úton" : "Készleten";
 
       await addDoc(collection(db, "parts"), {
         name: name.trim(),
         category: category.trim() || "Egyéb",
-        serialNumber: serialNumber.trim() || "-",
+        serialNumber: serialNumber.trim() || (isOnTheWay ? "Úton" : "-"),
         purchasePrice: priceNum,
-        status: "Készleten",
+        status: initialStatus,
+        arrived: !isOnTheWay,
+        isArrived: !isOnTheWay,
         buildId: null,
         soldPrice: null,
         soldAt: null,
@@ -321,11 +348,15 @@ export default function InventoryTab({ parts = [], userEmail }) {
     setEditingPart(part);
     setEditName(part.name || "");
     setEditCategory(part.category || categories[0] || "Egyéb");
-    setEditSerialNumber(part.serialNumber && part.serialNumber !== "-" ? part.serialNumber : "");
+    setEditSerialNumber(
+      part.serialNumber && part.serialNumber !== "-" && part.serialNumber !== "Úton"
+        ? part.serialNumber
+        : ""
+    );
     setEditPurchasePrice(
       part.purchasePrice !== undefined && part.purchasePrice !== null ? String(part.purchasePrice) : "0"
     );
-    setEditStatus(part.status || "Készleten");
+    setEditStatus(normalizePartStatus(part));
     setEditPaidWithOwnCard(Boolean(part.paidWithOwnCard));
     setEditInvoiceFile(null);
     setRemoveExistingInvoice(false);
@@ -380,13 +411,17 @@ export default function InventoryTab({ parts = [], userEmail }) {
       const finalPhotoUrls = finalPhotos.map((ph) => ph.url);
 
       const nextStatus = STATUSES.includes(editStatus) ? editStatus : "Készleten";
+      const isArrivedNow = nextStatus !== "Úton";
 
       await updateDoc(doc(db, "parts", editingPart.id), {
         name: editName.trim(),
         category: editCategory.trim() || "Egyéb",
-        serialNumber: editSerialNumber.trim() || "-",
+        serialNumber: editSerialNumber.trim() || (nextStatus === "Úton" ? "Úton" : "-"),
         purchasePrice: priceNum,
         status: nextStatus,
+        arrived: isArrivedNow,
+        isArrived: isArrivedNow,
+        ...(isArrivedNow && editingPart.arrived === false ? { arrivedAt: Date.now() } : {}),
         ...(nextStatus === "Készleten" ? { buildId: null, soldAt: null, soldPrice: null } : {}),
         paidWithOwnCard: Boolean(editPaidWithOwnCard),
         paidByEmail: editPaidWithOwnCard ? (editingPart.paidByEmail || currentEmail) : null,
@@ -407,6 +442,26 @@ export default function InventoryTab({ parts = [], userEmail }) {
       setEditErrorMsg(`Hiba mentés közben: ${err?.message || "Ismeretlen hiba"}`);
     } finally {
       setSavingEdit(false);
+    }
+  }
+
+  async function handleConfirmArrivePart() {
+    if (!arriveTargetPart) return;
+    const part = arriveTargetPart;
+    setArriveTargetPart(null);
+    setArrivingPart(true);
+
+    try {
+      const nextSn = part.serialNumber === "Úton" ? "-" : (part.serialNumber || "-");
+      await updateDoc(doc(db, "parts", part.id), {
+        status: "Készleten",
+        serialNumber: nextSn,
+        arrived: true,
+        isArrived: true,
+        arrivedAt: Date.now()
+      });
+    } finally {
+      setArrivingPart(false);
     }
   }
 
@@ -450,6 +505,8 @@ export default function InventoryTab({ parts = [], userEmail }) {
     try {
       await updateDoc(doc(db, "parts", part.id), {
         status: "Készleten",
+        arrived: true,
+        isArrived: true,
         soldPrice: null,
         soldAt: null,
         buildId: null
@@ -636,7 +693,17 @@ export default function InventoryTab({ parts = [], userEmail }) {
             </div>
           </div>
 
-          <div style={{ marginTop: 10 }}>
+          <div className="row" style={{ marginTop: 10, gap: 16 }}>
+            <label style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+              <input
+                type="checkbox"
+                style={{ width: "auto" }}
+                checked={isOnTheWay}
+                onChange={(e) => setIsOnTheWay(e.target.checked)}
+              />
+              <span>Még nem érkezett meg (Úton)</span>
+            </label>
+
             <label style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
               <input
                 type="checkbox"
@@ -674,14 +741,20 @@ export default function InventoryTab({ parts = [], userEmail }) {
 
       {/* Szűrők és kereső */}
       <div className="row" style={{ marginBottom: 14, flexWrap: "wrap", gap: 10 }}>
-        <div className="row">
+        <div className="row" style={{ flexWrap: "wrap" }}>
           <button
             className={`btn ${statusFilter === "active" ? "" : "btn-ghost"}`}
             onClick={() => setStatusFilter("active")}
           >
             Aktív készlet
           </button>
-          {STATUSES.map((st) => (
+          <button
+            className={`btn ${statusFilter === "Úton" ? "" : "btn-ghost"}`}
+            onClick={() => setStatusFilter("Úton")}
+          >
+            Úton ({onTheWayCount})
+          </button>
+          {["Készleten", "Beépítve", "Eladva"].map((st) => (
             <button
               key={st}
               className={`btn ${statusFilter === st ? "" : "btn-ghost"}`}
@@ -725,8 +798,9 @@ export default function InventoryTab({ parts = [], userEmail }) {
       ) : (
         <div className="grid-2">
           {filteredParts.map((part) => {
-            const st = part.status || "Készleten";
+            const st = normalizePartStatus(part);
             const isSold = st === "Eladva";
+            const isOnWay = st === "Úton";
             const marketPrice = part.topMarketOffers?.[0]?.price;
             const partPhotos = getPartPhotoList(part);
 
@@ -751,9 +825,11 @@ export default function InventoryTab({ parts = [], userEmail }) {
                         className={`badge ${
                           isSold
                             ? "badge-green"
-                            : st === "Beépítve"
-                              ? "badge-purple"
-                              : "badge-blue"
+                            : isOnWay
+                              ? "badge-orange"
+                              : st === "Beépítve"
+                                ? "badge-purple"
+                                : "badge-blue"
                         }`}
                       >
                         {st}
@@ -826,7 +902,16 @@ export default function InventoryTab({ parts = [], userEmail }) {
                   <button className="btn btn-ghost" onClick={() => openEditModal(part)}>
                     <Pencil size={14} /> Szerkesztés
                   </button>
-                  {!isSold && st !== "Beépítve" && (
+                  {isOnWay && (
+                    <button
+                      className="btn btn-orange"
+                      disabled={arrivingPart}
+                      onClick={() => setArriveTargetPart(part)}
+                    >
+                      <PackageCheck size={14} /> Megérkezett
+                    </button>
+                  )}
+                  {!isSold && !isOnWay && st !== "Beépítve" && (
                     <button className="btn btn-green" onClick={() => openSellModal(part)}>
                       Eladás
                     </button>
@@ -852,6 +937,69 @@ export default function InventoryTab({ parts = [], userEmail }) {
               </div>
             );
           })}
+        </div>
+      )}
+
+      {/* Érkeztetés megerősítő modál */}
+      {arriveTargetPart && (
+        <div
+          onClick={() => !arrivingPart && setArriveTargetPart(null)}
+          style={{
+            position: "fixed",
+            inset: 0,
+            background: "rgba(0, 0, 0, 0.7)",
+            backdropFilter: "blur(3px)",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "center",
+            padding: 16,
+            zIndex: 1000
+          }}
+        >
+          <div
+            className="card"
+            onClick={(e) => e.stopPropagation()}
+            style={{ width: "100%", maxWidth: 420, margin: 0, borderRadius: 12 }}
+          >
+            <div className="row" style={{ marginBottom: 10 }}>
+              <h3 style={{ margin: 0 }}>Alkatrész érkeztetése</h3>
+              <button
+                type="button"
+                className="btn btn-ghost"
+                style={{ padding: 6 }}
+                onClick={() => setArriveTargetPart(null)}
+                disabled={arrivingPart}
+              >
+                <X size={16} />
+              </button>
+            </div>
+
+            <div style={{ fontSize: 13, lineHeight: 1.5 }}>
+              Megérkezett ez a tétel: <strong>{arriveTargetPart.name}</strong>?
+              <div className="muted" style={{ marginTop: 6, fontSize: 12 }}>
+                Állapota <strong>Készleten</strong> státuszra vált, és beépíthetővé / eladhatóvá válik.
+              </div>
+            </div>
+
+            <div className="row" style={{ marginTop: 14, justifyContent: "flex-end" }}>
+              <button
+                type="button"
+                className="btn btn-ghost"
+                onClick={() => setArriveTargetPart(null)}
+                disabled={arrivingPart}
+              >
+                Mégse
+              </button>
+              <button
+                type="button"
+                className="btn btn-green"
+                disabled={arrivingPart}
+                onClick={handleConfirmArrivePart}
+              >
+                <PackageCheck size={14} /> {arrivingPart ? "Mentés..." : "Megérkezett"}
+              </button>
+            </div>
+          </div>
         </div>
       )}
 
@@ -984,7 +1132,7 @@ export default function InventoryTab({ parts = [], userEmail }) {
               )}
             </div>
 
-            {/* Termékképek: meglévők + „További kép feltöltése” gomb külön mezőkkel */}
+            {/* Termékképek */}
             <div
               style={{
                 marginTop: 10,
@@ -1080,12 +1228,6 @@ export default function InventoryTab({ parts = [], userEmail }) {
                   </button>
                 </div>
               ))}
-
-              {editExistingPhotos.length === 0 && editPhotoSlots.length === 0 && (
-                <div className="muted" style={{ fontSize: 12 }}>
-                  Kattints a „További kép feltöltése” gombra új kép hozzáadásához a galériából vagy kamerával.
-                </div>
-              )}
             </div>
 
             {editErrorMsg && (
