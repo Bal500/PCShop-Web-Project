@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useState } from "react";
 import { addDoc, collection, deleteDoc, doc, updateDoc } from "firebase/firestore";
-import { getDownloadURL, ref, uploadBytes } from "firebase/storage";
+import { deleteObject, getDownloadURL, ref, uploadBytes } from "firebase/storage";
 import {
   Plus,
   X,
@@ -50,13 +50,45 @@ function createPhotoSlot() {
   };
 }
 
+function extractStoragePathFromUrl(fileUrl) {
+  if (!fileUrl || typeof fileUrl !== "string") return null;
+  try {
+    const oMatch = fileUrl.match(/\/o\/([^?]+)/);
+    if (oMatch?.[1]) return decodeURIComponent(oMatch[1]);
+
+    const parsed = new URL(fileUrl);
+    if (parsed.hostname === "storage.googleapis.com") {
+      const parts = parsed.pathname.replace(/^\/+/, "").split("/");
+      if (parts.length >= 2) {
+        parts.shift();
+        return decodeURIComponent(parts.join("/"));
+      }
+    }
+  } catch (_) {}
+  return null;
+}
+
+async function deleteStorageFileSafe(fileUrl, explicitPath = null) {
+  try {
+    const targetPath = explicitPath || extractStoragePathFromUrl(fileUrl);
+    if (!targetPath) return false;
+    await deleteObject(ref(storage, targetPath));
+    return true;
+  } catch (err) {
+    if (err?.code === "storage/object-not-found") return true;
+    console.error("Storage törlési hiba:", err?.code, err?.message, { fileUrl, explicitPath });
+    return false;
+  }
+}
+
 async function uploadSingleFile(file, folder) {
-  if (!file) return { url: null, name: null };
+  if (!file) return { url: null, name: null, storagePath: null };
   const safeName = file.name.replace(/[^a-zA-Z0-9._-]/g, "_");
-  const sRef = ref(storage, `${folder}/${Date.now()}_${safeName}`);
+  const storagePath = `${folder}/${Date.now()}_${safeName}`;
+  const sRef = ref(storage, storagePath);
   await uploadBytes(sRef, file);
   const url = await getDownloadURL(sRef);
-  return { url, name: file.name };
+  return { url, name: file.name, storagePath };
 }
 
 async function uploadPhotoSlots(slots, folder = "part_photos") {
@@ -74,7 +106,8 @@ async function uploadPhotoSlots(slots, folder = "part_photos") {
       return {
         id: `${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 7)}`,
         name: file.name,
-        url
+        url,
+        storagePath
       };
     })
   );
@@ -92,7 +125,8 @@ function getPartPhotoList(part) {
       result.push({
         id: (typeof ph === "object" && ph?.id) || `ph-${idx}-${seen.size}`,
         name: (typeof ph === "object" && ph?.name) || `Kép ${idx + 1}`,
-        url
+        url,
+        storagePath: (typeof ph === "object" && ph?.storagePath) || null
       });
     });
   }
@@ -104,7 +138,8 @@ function getPartPhotoList(part) {
       result.push({
         id: `purl-${idx}-${seen.size}`,
         name: `Kép ${idx + 1}`,
-        url
+        url,
+        storagePath: null
       });
     });
   }
@@ -114,7 +149,8 @@ function getPartPhotoList(part) {
     result.push({
       id: "legacy-photo",
       name: part.photoFileName || "Termékkép",
-      url: part.photoFileUrl
+      url: part.photoFileUrl,
+      storagePath: part.photoStoragePath || null
     });
   }
 
@@ -197,7 +233,7 @@ export default function InventoryTab({ parts = [], userEmail }) {
   const [savingEdit, setSavingEdit] = useState(false);
 
   // Szűrők és kereső
-  const [statusFilter, setStatusFilter] = useState("active"); // "active" | "Készleten" | "Úton" | "Beépítve" | "Eladva" | "all"
+  const [statusFilter, setStatusFilter] = useState("active");
   const [categoryFilter, setCategoryFilter] = useState("all");
   const [search, setSearch] = useState("");
 
@@ -300,11 +336,13 @@ export default function InventoryTab({ parts = [], userEmail }) {
     try {
       let invoiceFileUrl = null;
       let invoiceFileName = null;
+      let invoiceStoragePath = null;
 
       if (invoiceFile) {
         const uploadedInv = await uploadSingleFile(invoiceFile, "invoices");
         invoiceFileUrl = uploadedInv.url;
         invoiceFileName = uploadedInv.name;
+        invoiceStoragePath = uploadedInv.storagePath;
       }
 
       const uploadedPhotos = await uploadPhotoSlots(newFormPhotoSlots, "part_photos");
@@ -326,10 +364,12 @@ export default function InventoryTab({ parts = [], userEmail }) {
         paidByEmail: paidWithOwnCard ? currentEmail : null,
         invoiceFileUrl,
         invoiceFileName,
+        invoiceStoragePath,
         photos: uploadedPhotos,
         photoUrls,
         photoFileUrl: photoUrls[0] || null,
         photoFileName: uploadedPhotos[0]?.name || null,
+        photoStoragePath: uploadedPhotos[0]?.storagePath || null,
         createdByEmail: currentEmail,
         createdAt: Date.now()
       });
@@ -392,13 +432,23 @@ export default function InventoryTab({ parts = [], userEmail }) {
 
     setSavingEdit(true);
     try {
+      const originalPhotos = getPartPhotoList(editingPart);
+      const keptExistingIds = new Set(editExistingPhotos.map((ph) => ph.id));
+      const removedPhotos = originalPhotos.filter((ph) => !keptExistingIds.has(ph.id));
+
+      const shouldDeleteOldInvoice =
+        Boolean(editingPart.invoiceFileUrl) &&
+        (removeExistingInvoice || Boolean(editInvoiceFile));
+
       let invoiceFileUrl = removeExistingInvoice ? null : (editingPart.invoiceFileUrl || null);
       let invoiceFileName = removeExistingInvoice ? null : (editingPart.invoiceFileName || null);
+      let invoiceStoragePath = removeExistingInvoice ? null : (editingPart.invoiceStoragePath || null);
 
       if (editInvoiceFile) {
         const uploadedInv = await uploadSingleFile(editInvoiceFile, "invoices");
         invoiceFileUrl = uploadedInv.url;
         invoiceFileName = uploadedInv.name;
+        invoiceStoragePath = uploadedInv.storagePath;
       }
 
       const newlyUploadedPhotos = await uploadPhotoSlots(editPhotoSlots, "part_photos");
@@ -427,12 +477,21 @@ export default function InventoryTab({ parts = [], userEmail }) {
         paidByEmail: editPaidWithOwnCard ? (editingPart.paidByEmail || currentEmail) : null,
         invoiceFileUrl,
         invoiceFileName,
+        invoiceStoragePath,
         photos: finalPhotos,
         photoUrls: finalPhotoUrls,
         photoFileUrl: finalPhotoUrls[0] || null,
         photoFileName: finalPhotos[0]?.name || null,
+        photoStoragePath: finalPhotos[0]?.storagePath || null,
         updatedAt: Date.now()
       });
+
+      await Promise.all([
+        ...removedPhotos.map((ph) => deleteStorageFileSafe(ph.url, ph.storagePath)),
+        ...(shouldDeleteOldInvoice
+          ? [deleteStorageFileSafe(editingPart.invoiceFileUrl, editingPart.invoiceStoragePath)]
+          : [])
+      ]);
 
       setEditingPart(null);
       setEditInvoiceFile(null);
@@ -523,6 +582,14 @@ export default function InventoryTab({ parts = [], userEmail }) {
     setDeletingPartId(part.id);
 
     try {
+      const photosToDelete = getPartPhotoList(part);
+      await Promise.all([
+        ...photosToDelete.map((ph) => deleteStorageFileSafe(ph.url, ph.storagePath)),
+        ...(part.invoiceFileUrl
+          ? [deleteStorageFileSafe(part.invoiceFileUrl, part.invoiceStoragePath)]
+          : [])
+      ]);
+
       await deleteDoc(doc(db, "parts", part.id));
     } finally {
       setDeletingPartId(null);

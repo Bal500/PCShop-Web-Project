@@ -3,6 +3,10 @@ import { addDoc, collection, deleteDoc, doc } from "firebase/firestore";
 import { Plus, X, Flame, Trash2, ExternalLink } from "lucide-react";
 import { db } from "../firebase";
 
+function getDealLink(deal) {
+  return deal?.url || deal?.link || deal?.adUrl || deal?.sourceUrl || null;
+}
+
 export default function DealHunterTab({ dealWatches = [], foundDeals = [] }) {
   const [showAddWatch, setShowAddWatch] = useState(false);
   const [queryText, setQueryText] = useState("");
@@ -36,6 +40,7 @@ export default function DealHunterTab({ dealWatches = [], foundDeals = [] }) {
       await addDoc(collection(db, "deal_watches"), {
         query: cleanQuery,
         maxPrice: numericMax,
+        enabled: true,
         active: true,
         createdAt: Date.now()
       });
@@ -175,58 +180,61 @@ export default function DealHunterTab({ dealWatches = [], foundDeals = [] }) {
         {foundDeals.length === 0 ? (
           <div className="muted">Még nincs rögzített találat.</div>
         ) : (
-          foundDeals.map((deal) => (
-            <div
-              key={deal.id}
-              className="row"
-              style={{
-                padding: "8px 0",
-                borderBottom: "1px solid var(--border)",
-                gap: 10
-              }}
-            >
-              <div style={{ minWidth: 0 }}>
-                <strong style={{ fontSize: 14 }}>{deal.title || deal.query || "Ajánlat"}</strong>
-                <div className="muted" style={{ fontSize: 12, marginTop: 2 }}>
-                  {deal.price !== undefined && deal.price !== null && (
-                    <strong className="green" style={{ marginRight: 8 }}>
-                      {Number(deal.price).toLocaleString("hu-HU")} Ft
-                    </strong>
-                  )}
-                  {deal.query && <span>Keresés: {deal.query}</span>}
-                </div>
-                {deal.url && (
-                  <div style={{ marginTop: 4 }}>
-                    <a
-                      href={deal.url}
-                      target="_blank"
-                      rel="noreferrer"
-                      style={{
-                        color: "#60a5fa",
-                        fontSize: 12,
-                        display: "inline-flex",
-                        alignItems: "center",
-                        gap: 4
-                      }}
-                    >
-                      <ExternalLink size={12} /> Hirdetés megnyitása
-                    </a>
-                  </div>
-                )}
-              </div>
-
-              <button
-                type="button"
-                className="btn btn-red"
-                style={{ padding: "4px 8px" }}
-                disabled={deletingId === deal.id}
-                onClick={() => setDeleteTargetDeal(deal)}
-                title="Találat törlése"
+          foundDeals.map((deal) => {
+            const dealLink = getDealLink(deal);
+            return (
+              <div
+                key={deal.id}
+                className="row"
+                style={{
+                  padding: "8px 0",
+                  borderBottom: "1px solid var(--border)",
+                  gap: 10
+                }}
               >
-                <Trash2 size={13} /> Törlés
-              </button>
-            </div>
-          ))
+                <div style={{ minWidth: 0 }}>
+                  <strong style={{ fontSize: 14 }}>{deal.title || deal.query || "Ajánlat"}</strong>
+                  <div className="muted" style={{ fontSize: 12, marginTop: 2 }}>
+                    {deal.price !== undefined && deal.price !== null && (
+                      <strong className="green" style={{ marginRight: 8 }}>
+                        {Number(deal.price).toLocaleString("hu-HU")} Ft
+                      </strong>
+                    )}
+                    {deal.query && <span>Keresés: {deal.query}</span>}
+                  </div>
+                  {dealLink && (
+                    <div style={{ marginTop: 4 }}>
+                      <a
+                        href={dealLink}
+                        target="_blank"
+                        rel="noreferrer"
+                        style={{
+                          color: "#60a5fa",
+                          fontSize: 12,
+                          display: "inline-flex",
+                          alignItems: "center",
+                          gap: 4
+                        }}
+                      >
+                        <ExternalLink size={12} /> Hirdetés megnyitása
+                      </a>
+                    </div>
+                  )}
+                </div>
+
+                <button
+                  type="button"
+                  className="btn btn-red"
+                  style={{ padding: "4px 8px" }}
+                  disabled={deletingId === deal.id}
+                  onClick={() => setDeleteTargetDeal(deal)}
+                  title="Találat törlése"
+                >
+                  <Trash2 size={13} /> Törlés
+                </button>
+              </div>
+            );
+          })
         )}
       </div>
 

@@ -2,15 +2,26 @@
 
 import React, { useEffect, useState } from "react";
 import { onAuthStateChanged, signInWithEmailAndPassword, signOut } from "firebase/auth";
-import { collection, doc, onSnapshot, orderBy, query, setDoc, serverTimestamp } from "firebase/firestore";
+import {
+  addDoc,
+  collection,
+  doc,
+  onSnapshot,
+  orderBy,
+  query,
+  serverTimestamp,
+  setDoc,
+  updateDoc
+} from "firebase/firestore";
 import { getToken } from "firebase/messaging";
-import { Package, Wrench, Wallet, Flame, LogOut, Cpu, ShieldCheck } from "lucide-react";
+import { Package, Wrench, Wallet, Flame, LogOut, Cpu, ShieldCheck, ClipboardList } from "lucide-react";
 import { auth, db, getMessagingSafe } from "./firebase";
 import InventoryTab from "./components/InventoryTab";
 import BuilderTab from "./components/BuilderTab";
 import FinanceTab from "./components/FinanceTab";
 import DealHunterTab from "./components/DealHunterTab";
 import WarrantyTab from "./components/WarrantyTab";
+import PlannerTab from "./components/PlannerTab";
 
 const ALLOWED_EMAILS = [
   "fabianbal500@gmail.com",
@@ -29,6 +40,7 @@ export default function App() {
   const [manualSales, setManualSales] = useState([]);
   const [warrantyItems, setWarrantyItems] = useState([]);
   const [warrantyComplaints, setWarrantyComplaints] = useState([]);
+  const [plans, setPlans] = useState([]);
 
   const [tab, setTab] = useState("inventory");
   const [parts, setParts] = useState([]);
@@ -76,8 +88,11 @@ export default function App() {
     const u8 = onSnapshot(query(collection(db, "warranty_complaints"), orderBy("createdAt", "desc")), (snap) => {
       setWarrantyComplaints(snap.docs.map((d) => ({ id: d.id, ...d.data() })));
     });
+    const u9 = onSnapshot(query(collection(db, "build_plans"), orderBy("createdAt", "desc")), (snap) => {
+      setPlans(snap.docs.map((d) => ({ id: d.id, ...d.data() })));
+    });
 
-    return () => { u1(); u2(); u3(); u4(); u5(); u6(); u7(); u8(); };
+    return () => { u1(); u2(); u3(); u4(); u5(); u6(); u7(); u8(); u9(); };
   }, [user]);
 
   async function registerPushToken(userEmail) {
@@ -87,7 +102,7 @@ export default function App() {
       if (perm !== "granted") return;
 
       const messaging = await getMessagingSafe();
-      if (!messaging || !VAPID_KEY || VAPID_KEY === "BJ79MZmer9zzmvoX50NQuZLqISBudcwByd04Ah4W-O6io4iRebliNerHzMgRX_aOfzXwuQoJpBJTf72e8cdps-w") return;
+      if (!messaging || !VAPID_KEY) return;
 
       const swReg = await navigator.serviceWorker.register("/firebase-messaging-sw.js");
       const token = await getToken(messaging, { vapidKey: VAPID_KEY, serviceWorkerRegistration: swReg });
@@ -99,7 +114,9 @@ export default function App() {
           updatedAt: serverTimestamp()
         }, { merge: true });
       }
-    } catch (_) {}
+    } catch (err) {
+      console.warn("Push token regisztrációs hiba:", err);
+    }
   }
 
   async function handleLogin(e) {
@@ -142,6 +159,7 @@ export default function App() {
   const navItems = [
     { id: "inventory", label: "Készlet", icon: Package },
     { id: "builder", label: "Gépépítő", icon: Wrench },
+    { id: "planner", label: "Géptervező", icon: ClipboardList },
     { id: "finance", label: "Pénzügy", icon: Wallet },
     { id: "warranty", label: "Garancia", icon: ShieldCheck },
     { id: "deals", label: "Deal Hunter", icon: Flame }
@@ -149,6 +167,35 @@ export default function App() {
 
   return (
     <div className="app-shell">
+      <style>{`
+        @media (max-width: 767px) {
+          .main-content {
+            padding-bottom: 84px !important;
+          }
+          .mobile-bottom-nav {
+            display: flex !important;
+            flex-direction: row !important;
+            flex-wrap: nowrap !important;
+            align-items: center !important;
+            justify-content: flex-start !important;
+            gap: 6px !important;
+            padding: 0 8px !important;
+            overflow-x: auto !important;
+            overflow-y: hidden !important;
+            -webkit-overflow-scrolling: touch;
+          }
+          .mobile-bottom-nav::-webkit-scrollbar {
+            display: none;
+          }
+          .mobile-bottom-nav button {
+            flex: 0 0 auto !important;
+            min-width: 82px !important;
+            padding: 10px 10px !important;
+            white-space: nowrap !important;
+          }
+        }
+      `}</style>
+
       <aside className="desktop-sidebar">
         <div className="row" style={{ marginBottom: 12 }}>
           <strong style={{ display: "flex", alignItems: "center", gap: 8 }}>
@@ -171,6 +218,50 @@ export default function App() {
       <main className="main-content">
         {tab === "inventory" && <InventoryTab parts={parts} userEmail={user.email} />}
         {tab === "builder" && <BuilderTab parts={parts} builds={builds} />}
+        {tab === "planner" && (
+          <PlannerTab
+            parts={parts}
+            plans={plans}
+            onPromoteToBuilder={async (plan) => {
+              const availableIds = Array.from(new Set(plan.partIds || []));
+              const picked = parts.filter(
+                (p) => availableIds.includes(p.id) && p.status === "Készleten" && !p.buildId
+              );
+              if (picked.length === 0) return;
+
+              const totalCost = picked.reduce((s, p) => s + Number(p.purchasePrice || 0), 0);
+              const created = await addDoc(collection(db, "builds"), {
+                name: plan.name,
+                partIds: picked.map((p) => p.id),
+                partsSummary: picked.map((p) => ({
+                  id: p.id,
+                  name: p.name,
+                  category: p.category || "",
+                  serialNumber: p.serialNumber || "",
+                  purchasePrice: Number(p.purchasePrice || 0),
+                  invoiceFileUrl: p.invoiceFileUrl || null
+                })),
+                totalCost,
+                status: "Összerakva",
+                soldPrice: null,
+                soldAt: null,
+                createdAt: Date.now()
+              });
+
+              await Promise.all(
+                picked.map((p) =>
+                  updateDoc(doc(db, "parts", p.id), {
+                    buildId: created.id,
+                    status: "Beépítve",
+                    soldAt: null,
+                    soldPrice: null
+                  })
+                )
+              );
+              setTab("builder");
+            }}
+          />
+        )}
         {tab === "finance" && (
           <FinanceTab
             parts={parts}

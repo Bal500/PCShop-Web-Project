@@ -11,15 +11,15 @@ if (!admin.apps.length) {
 const db = admin.firestore();
 
 const ALLOWED_EMAILS = [
-    "te.email.cimed@gmail.com",
-    "baratod.email.cime@gmail.com"
+    "fabianbal500@gmail.com",
+    "beastmaster0626@gmail.com"
 ];
 
 const USER_AGENT = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15";
 
 async function searchHardveraproInternal(query) {
     const encodedQuery = encodeURIComponent(query.trim());
-    const searchUrl = `https://hardverapro.hu/aprok/kereses.php?stext=${encodedQuery}&minprice=1000`;
+    const searchUrl = `https://hardverapro.hu/aprok/hardver/keres.php?stext=${encodedQuery}`;
 
     const response = await axios.get(searchUrl, {
         headers: { "User-Agent": USER_AGENT },
@@ -36,7 +36,7 @@ async function searchHardveraproInternal(query) {
 
         const priceText = $(element).find(".uad-price").text().trim();
         const isIced = priceText.toLowerCase().includes("jegelve") ||
-                       $(element).find(".uad-info").text().toLowerCase().includes("jegelve");
+                      $(element).find(".uad-info").text().toLowerCase().includes("jegelve");
 
         if (isIced || !title || !url) return;
 
@@ -47,7 +47,7 @@ async function searchHardveraproInternal(query) {
         const positiveMatch = ratingText.match(/\+?\s*(\d+)/);
         const positiveRatings = positiveMatch ? parseInt(positiveMatch[1], 10) : 0;
 
-        if (positiveRatings >= 5) {
+        if (positiveRatings >= 0) {
             validListings.push({
                 title: `[HA] ${title}`,
                 price: numericPrice,
@@ -58,66 +58,12 @@ async function searchHardveraproInternal(query) {
     });
 
     validListings.sort((a, b) => a.price - b.price);
-    return validListings.slice(0, 3);
-}
-
-async function searchVintedInternal(query) {
-    const initResponse = await axios.get("https://www.vinted.hu", {
-        headers: {
-            "User-Agent": USER_AGENT,
-            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-            "Accept-Language": "hu-HU,hu;q=0.9,en-US;q=0.8,en;q=0.7"
-        },
-        timeout: 10000
-    });
-
-    const rawCookies = initResponse.headers["set-cookie"];
-    if (!rawCookies) {
-        throw new Error("A Vinted nem adott vissza munkamenet sütit.");
-    }
-    const cookieHeader = rawCookies.map(c => c.split(";")[0]).join("; ");
-
-    const encodedQuery = encodeURIComponent(query.trim());
-    const apiUrl = `https://www.vinted.hu/api/v2/catalog/items?search_text=${encodedQuery}&order=price_low_to_high&price_from=1000&currency=HUF&per_page=40`;
-
-    const apiResponse = await axios.get(apiUrl, {
-        headers: {
-            "User-Agent": USER_AGENT,
-            "Cookie": cookieHeader,
-            "Accept": "application/json, text/plain, */*"
-        },
-        timeout: 10000
-    });
-
-    const items = apiResponse.data.items || [];
-    const validListings = [];
-
-    for (const item of items) {
-        const rawPrice = (typeof item.price === "object" && item.price !== null)
-            ? item.price.amount
-            : item.price;
-        const numericPrice = Math.round(parseFloat(rawPrice));
-
-        if (isNaN(numericPrice) || numericPrice < 1000) continue;
-
-        const sellerRatings = item.user?.feedback_count ?? item.user?.positive_feedback_count ?? 5;
-
-        if (sellerRatings >= 5) {
-            validListings.push({
-                title: `[Vinted] ${item.title}`,
-                price: numericPrice,
-                sellerPositiveRating: sellerRatings,
-                url: item.url || `https://www.vinted.hu/items/${item.id}`
-            });
-        }
-    }
-
-    validListings.sort((a, b) => a.price - b.price);
-    return validListings.slice(0, 3);
+    return validListings.slice(0, 10);
 }
 
 exports.getHardveraproPrice = onCall({ region: "europe-west1" }, async (request) => {
-    if (!request.auth || !ALLOWED_EMAILS.includes(request.auth.token.email)) {
+    const userEmail = (request.auth?.token?.email || "").toLowerCase();
+    if (!request.auth || !ALLOWED_EMAILS.includes(userEmail)) {
         throw new HttpsError("permission-denied", "Nincs jogosultságod.");
     }
     const query = request.data.query;
@@ -126,40 +72,28 @@ exports.getHardveraproPrice = onCall({ region: "europe-west1" }, async (request)
     }
     try {
         const top3 = await searchHardveraproInternal(query);
-        return { found: top3.length > 0, top3 };
+        return { found: top3.length > 0, top3: top3.slice(0, 3) };
     } catch (e) {
+        console.error("getHardveraproPrice hiba:", e);
         throw new HttpsError("internal", "HardverApró lekérdezési hiba.");
-    }
-});
-
-exports.getVintedPrice = onCall({ region: "europe-west1" }, async (request) => {
-    if (!request.auth || !ALLOWED_EMAILS.includes(request.auth.token.email)) {
-        throw new HttpsError("permission-denied", "Nincs jogosultságod.");
-    }
-    const query = request.data.query;
-    if (!query || !query.trim()) {
-        throw new HttpsError("invalid-argument", "Hiányzó keresési kifejezés.");
-    }
-    try {
-        const top3 = await searchVintedInternal(query);
-        return { found: top3.length > 0, top3 };
-    } catch (e) {
-        throw new HttpsError("internal", "Vinted lekérdezési hiba.");
     }
 });
 
 exports.dealHunterCron = onSchedule(
     {
-        schedule: "every 15 minutes",
+        schedule: "every 60 minutes",
         region: "europe-west1",
         timeZone: "Europe/Budapest"
     },
     async () => {
-        const watchesSnap = await db.collection("deal_watches")
-            .where("enabled", "==", true)
-            .get();
-
+        const watchesSnap = await db.collection("deal_watches").get();
         if (watchesSnap.empty) return;
+
+        const activeWatches = watchesSnap.docs.filter((d) => {
+            const data = d.data();
+            return data.enabled !== false && data.active !== false;
+        });
+        if (activeWatches.length === 0) return;
 
         const tokensSnap = await db.collection("device_tokens").get();
         const uniqueTokens = [...new Set(
@@ -169,27 +103,26 @@ exports.dealHunterCron = onSchedule(
                 .map(d => d.token)
         )];
 
-        for (const watchDoc of watchesSnap.docs) {
+        for (const watchDoc of activeWatches) {
             const watch = watchDoc.data();
             const query = (watch.query || "").trim();
-            const maxPrice = Number(watch.maxPrice || 0);
-            const source = Number(watch.source ?? 2);
+            const hasMaxPrice = watch.maxPrice !== null && watch.maxPrice !== undefined && String(watch.maxPrice).trim() !== "";
+            const maxPrice = hasMaxPrice ? Number(watch.maxPrice) : Infinity;
 
-            if (!query || maxPrice <= 0) continue;
+            if (!query || (hasMaxPrice && (Number.isNaN(maxPrice) || maxPrice <= 0))) continue;
 
             const alreadyNotified = new Set(Array.isArray(watch.notifiedUrls) ? watch.notifiedUrls : []);
             if (watch.lastNotifiedUrl) alreadyNotified.add(watch.lastNotifiedUrl);
 
             let candidates = [];
-            if (source === 0 || source === 2) {
-                try { candidates = candidates.concat(await searchHardveraproInternal(query)); } catch (_) {}
-            }
-            if (source === 1 || source === 2) {
-                try { candidates = candidates.concat(await searchVintedInternal(query)); } catch (_) {}
+            try {
+                candidates = await searchHardveraproInternal(query);
+            } catch (e) {
+                console.warn("HA keresési hiba:", query, e?.message);
             }
 
             const newDealsBelowTarget = candidates
-                .filter(item => item.price <= maxPrice && !alreadyNotified.has(item.url))
+                .filter(item => item.url && item.price <= maxPrice && !alreadyNotified.has(item.url))
                 .sort((a, b) => a.price - b.price);
 
             if (newDealsBelowTarget.length === 0) continue;
@@ -200,12 +133,16 @@ exports.dealHunterCron = onSchedule(
                         await admin.messaging().sendEachForMulticast({
                             notification: {
                                 title: `Deal Hunter: ${query} — ${deal.price.toLocaleString("hu-HU")} Ft`,
-                                body: `${deal.title} (+${deal.sellerPositiveRating}) • Célár: ${maxPrice.toLocaleString("hu-HU")} Ft`
+                                body: hasMaxPrice
+                                    ? `${deal.title} (+${deal.sellerPositiveRating}) • Célár: ${maxPrice.toLocaleString("hu-HU")} Ft`
+                                    : `${deal.title} (+${deal.sellerPositiveRating})`
                             },
                             data: { url: deal.url, query, price: String(deal.price) },
                             tokens: uniqueTokens
                         });
-                    } catch (_) {}
+                    } catch (e) {
+                        console.warn("FCM küldési hiba:", e?.message);
+                    }
                 }
 
                 alreadyNotified.add(deal.url);
@@ -215,7 +152,7 @@ exports.dealHunterCron = onSchedule(
                     query,
                     title: deal.title,
                     price: deal.price,
-                    maxPrice,
+                    maxPrice: hasMaxPrice ? maxPrice : null,
                     sellerPositiveRating: deal.sellerPositiveRating,
                     url: deal.url,
                     foundAt: admin.firestore.FieldValue.serverTimestamp()

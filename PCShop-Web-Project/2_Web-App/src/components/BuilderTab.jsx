@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useState } from "react";
 import { addDoc, collection, deleteDoc, doc, updateDoc } from "firebase/firestore";
-import { getDownloadURL, ref, uploadBytes } from "firebase/storage";
-import { Plus, X, Cpu, Trash2, Pencil, Check, Camera } from "lucide-react";
+import { deleteObject, getDownloadURL, ref, uploadBytes } from "firebase/storage";
+import { Plus, X, Cpu, Trash2, Pencil, Check, Camera, FileText, EyeOff, Eye } from "lucide-react";
 import { db, storage } from "../firebase";
 
 const SLOT_CATEGORIES = [
@@ -29,11 +29,57 @@ const EMPTY_MULTI = {
   storage: [""]
 };
 
+function formatSn(sn) {
+  if (!sn || sn === "-" || sn === "Úton" || sn === "Nincs") return null;
+  return sn;
+}
+
+function formatPartOptionText(p, demoMode) {
+  const sn = formatSn(p.serialNumber);
+  const snPart = sn ? ` • SN: ${sn}` : "";
+  if (demoMode) {
+    return `${p.name}${snPart}`;
+  }
+  const priceText = `${Number(p.purchasePrice || 0).toLocaleString("hu-HU")} Ft`;
+  return `${p.name} (${priceText}${snPart})`;
+}
+
 function createPhotoSlot() {
   return {
     uid: `pc-slot-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
     file: null
   };
+}
+
+function extractStoragePathFromUrl(fileUrl) {
+  if (!fileUrl || typeof fileUrl !== "string") return null;
+  try {
+    const oMatch = fileUrl.match(/\/o\/([^?]+)/);
+    if (oMatch?.[1]) return decodeURIComponent(oMatch[1]);
+
+    const parsed = new URL(fileUrl);
+    if (parsed.hostname === "storage.googleapis.com") {
+      const parts = parsed.pathname.replace(/^\/+/, "").split("/");
+      if (parts.length >= 2) {
+        parts.shift();
+        return decodeURIComponent(parts.join("/"));
+      }
+    }
+  } catch (_) {}
+  return null;
+}
+
+async function deleteStorageFileSafe(fileUrl, explicitPath = null) {
+  try {
+    const targetPath = explicitPath || extractStoragePathFromUrl(fileUrl);
+    if (!targetPath) return false;
+    await deleteObject(ref(storage, targetPath));
+    return true;
+  } catch (err) {
+    if (err?.code === "storage/object-not-found") return true;
+    console.error("Storage törlési hiba:", err?.code, err?.message, { fileUrl, explicitPath });
+    return false;
+  }
 }
 
 async function uploadBuildPhotoSlots(slots) {
@@ -44,13 +90,15 @@ async function uploadBuildPhotoSlots(slots) {
     validSlots.map(async (slot, idx) => {
       const file = slot.file;
       const safeName = file.name.replace(/[^a-zA-Z0-9._-]/g, "_");
-      const sRef = ref(storage, `build_photos/${Date.now()}_${idx}_${safeName}`);
+      const storagePath = `build_photos/${Date.now()}_${idx}_${safeName}`;
+      const sRef = ref(storage, storagePath);
       await uploadBytes(sRef, file);
       const url = await getDownloadURL(sRef);
       return {
         id: `${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 7)}`,
         name: file.name,
-        url
+        url,
+        storagePath
       };
     })
   );
@@ -68,10 +116,51 @@ function getBuildPhotoList(build) {
       result.push({
         id: (typeof ph === "object" && ph?.id) || `bph-${idx}-${seen.size}`,
         name: (typeof ph === "object" && ph?.name) || `PC kép ${idx + 1}`,
-        url
+        url,
+        storagePath: (typeof ph === "object" && ph?.storagePath) || null
       });
     });
   }
+
+  return result;
+}
+
+function getBuildInvoices(build, parts = []) {
+  const partById = new Map((parts || []).map((p) => [p.id, p]));
+  const items = Array.isArray(build?.partsSummary) ? build.partsSummary : [];
+  const idsFromBuild = Array.isArray(build?.partIds) ? build.partIds : [];
+  const allIds = Array.from(new Set([...items.map((i) => i?.id).filter(Boolean), ...idsFromBuild]));
+
+  const result = [];
+  const seenUrls = new Set();
+
+  allIds.forEach((pid, idx) => {
+    const live = partById.get(pid);
+    const sum = items.find((i) => i?.id === pid);
+    const label = live?.name || sum?.name || `Alkatrész ${idx + 1}`;
+
+    const liveInvoices = Array.isArray(live?.invoices) ? live.invoices : [];
+    liveInvoices.forEach((inv, iIdx) => {
+      if (inv?.url && !seenUrls.has(inv.url)) {
+        seenUrls.add(inv.url);
+        result.push({
+          id: inv.id || `${pid}-inv-${iIdx}`,
+          label: inv.label || label,
+          url: inv.url
+        });
+      }
+    });
+
+    const singleUrl = live?.invoiceFileUrl || sum?.invoiceFileUrl;
+    if (singleUrl && !seenUrls.has(singleUrl)) {
+      seenUrls.add(singleUrl);
+      result.push({
+        id: `${pid}-single`,
+        label: live?.invoiceFileName || label,
+        url: singleUrl
+      });
+    }
+  });
 
   return result;
 }
@@ -104,6 +193,8 @@ function BuildPhotoSlotPreview({ file }) {
 }
 
 export default function BuilderTab({ parts = [], builds = [] }) {
+  const [demoMode, setDemoMode] = useState(false);
+
   const [showBuilder, setShowBuilder] = useState(false);
   const [editingBuild, setEditingBuild] = useState(null);
   const [buildName, setBuildName] = useState("");
@@ -299,6 +390,10 @@ export default function BuilderTab({ parts = [], builds = [] }) {
 
     setSaving(true);
     try {
+      const originalPhotos = editingBuild ? getBuildPhotoList(editingBuild) : [];
+      const keptExistingIds = new Set(existingPhotos.map((ph) => ph.id));
+      const removedPhotos = originalPhotos.filter((ph) => !keptExistingIds.has(ph.id));
+
       const uploadedPhotos = await uploadBuildPhotoSlots(photoSlots);
       const seenUrls = new Set();
       const finalPhotos = [...existingPhotos, ...uploadedPhotos].filter((ph) => {
@@ -337,6 +432,12 @@ export default function BuilderTab({ parts = [], builds = [] }) {
           createdAt: now
         });
         targetBuildId = created.id;
+      }
+
+      if (removedPhotos.length > 0) {
+        await Promise.all(
+          removedPhotos.map((ph) => deleteStorageFileSafe(ph.url, ph.storagePath))
+        );
       }
 
       const previousIds = Array.isArray(editingBuild?.partIds) ? editingBuild.partIds : [];
@@ -423,6 +524,11 @@ export default function BuilderTab({ parts = [], builds = [] }) {
     setDeletingBuildId(build.id);
 
     try {
+      const photosToDelete = getBuildPhotoList(build);
+      await Promise.all(
+        photosToDelete.map((ph) => deleteStorageFileSafe(ph.url, ph.storagePath))
+      );
+
       const idsFromPartIds = Array.isArray(build.partIds) ? build.partIds : [];
       const idsFromSummary = Array.isArray(build.partsSummary)
         ? build.partsSummary.map((item) => item?.id).filter(Boolean)
@@ -458,21 +564,33 @@ export default function BuilderTab({ parts = [], builds = [] }) {
   const modalCost = Number(sellModalBuild?.totalCost || 0);
   const modalNumericPrice = Number(sellModalPrice);
   const modalPreviewProfit = !Number.isNaN(modalNumericPrice) ? modalNumericPrice - modalCost : null;
+  const partByIdMap = useMemo(() => new Map((parts || []).map((p) => [p.id, p])), [parts]);
 
   return (
     <div>
       <div className="row" style={{ marginBottom: 14 }}>
         <h2 style={{ margin: 0 }}>Gépösszeállító</h2>
-        <button
-          className="btn btn-green"
-          onClick={() => {
-            if (showBuilder) resetBuilder();
-            else openNewBuild();
-          }}
-        >
-          {showBuilder ? <X size={16} /> : <Plus size={16} />}
-          {showBuilder ? "Bezárás" : "Új gép készletből"}
-        </button>
+        <div className="row">
+          <button
+            type="button"
+            className={`btn ${demoMode ? "btn-orange" : "btn-ghost"}`}
+            onClick={() => setDemoMode((v) => !v)}
+            title="Elrejti a beszerzési árakat és a profitot, az eladási ár látható marad"
+          >
+            {demoMode ? <Eye size={16} /> : <EyeOff size={16} />}
+            {demoMode ? "Demo mód: BE" : "Demo mód"}
+          </button>
+          <button
+            className="btn btn-green"
+            onClick={() => {
+              if (showBuilder) resetBuilder();
+              else openNewBuild();
+            }}
+          >
+            {showBuilder ? <X size={16} /> : <Plus size={16} />}
+            {showBuilder ? "Bezárás" : "Új gép készletből"}
+          </button>
+        </div>
       </div>
 
       {showBuilder && (
@@ -506,6 +624,8 @@ export default function BuilderTab({ parts = [], builds = [] }) {
               if (!slot.multi) {
                 const currentId = singleSelection[slot.key] || "";
                 const options = getOptionsForSlot(slot.category, currentId);
+                const chosenPart = currentId ? partByIdMap.get(currentId) : null;
+                const chosenSn = formatSn(chosenPart?.serialNumber);
 
                 return (
                   <div
@@ -530,10 +650,15 @@ export default function BuilderTab({ parts = [], builds = [] }) {
                       <option value="">-- Nincs kiválasztva --</option>
                       {options.map((p) => (
                         <option key={p.id} value={p.id}>
-                          {p.name} ({Number(p.purchasePrice || 0).toLocaleString("hu-HU")} Ft)
+                          {formatPartOptionText(p, demoMode)}
                         </option>
                       ))}
                     </select>
+                    {chosenSn && (
+                      <div className="muted" style={{ fontSize: 11, marginTop: 4 }}>
+                        SN: <strong>{chosenSn}</strong>
+                      </div>
+                    )}
                   </div>
                 );
               }
@@ -563,33 +688,39 @@ export default function BuilderTab({ parts = [], builds = [] }) {
 
                   {slotIds.map((partId, idx) => {
                     const options = getOptionsForSlot(slot.category, partId);
+                    const chosenPart = partId ? partByIdMap.get(partId) : null;
+                    const chosenSn = formatSn(chosenPart?.serialNumber);
+
                     return (
-                      <div
-                        className="row"
-                        key={`${slot.key}-${idx}`}
-                        style={{ marginBottom: 6, gap: 6 }}
-                      >
-                        <select
-                          value={partId}
-                          onChange={(e) => handleMultiChange(slot.key, idx, e.target.value)}
-                        >
-                          <option value="">-- Válassz {slot.label.toLowerCase()} --</option>
-                          {options.map((p) => (
-                            <option key={p.id} value={p.id}>
-                              {p.name} ({Number(p.purchasePrice || 0).toLocaleString("hu-HU")} Ft)
-                            </option>
-                          ))}
-                        </select>
-                        {slotIds.length > 1 && (
-                          <button
-                            type="button"
-                            className="btn btn-red"
-                            style={{ padding: "6px 8px" }}
-                            onClick={() => removeMultiSlot(slot.key, idx)}
-                            title="Slot törlése"
+                      <div key={`${slot.key}-${idx}`} style={{ marginBottom: 8 }}>
+                        <div className="row" style={{ gap: 6 }}>
+                          <select
+                            value={partId}
+                            onChange={(e) => handleMultiChange(slot.key, idx, e.target.value)}
                           >
-                            <Trash2 size={13} />
-                          </button>
+                            <option value="">-- Válassz {slot.label.toLowerCase()} --</option>
+                            {options.map((p) => (
+                              <option key={p.id} value={p.id}>
+                                {formatPartOptionText(p, demoMode)}
+                              </option>
+                            ))}
+                          </select>
+                          {slotIds.length > 1 && (
+                            <button
+                              type="button"
+                              className="btn btn-red"
+                              style={{ padding: "6px 8px" }}
+                              onClick={() => removeMultiSlot(slot.key, idx)}
+                              title="Slot törlése"
+                            >
+                              <Trash2 size={13} />
+                            </button>
+                          )}
+                        </div>
+                        {chosenSn && (
+                          <div className="muted" style={{ fontSize: 11, marginTop: 3 }}>
+                            SN: <strong>{chosenSn}</strong>
+                          </div>
                         )}
                       </div>
                     );
@@ -599,7 +730,7 @@ export default function BuilderTab({ parts = [], builds = [] }) {
             })}
           </div>
 
-          {/* Képek az elkészült PC-ről: „További kép feltöltése” külön mezőkkel */}
+          {/* Képek az elkészült PC-ről */}
           <div
             style={{
               marginTop: 14,
@@ -695,12 +826,6 @@ export default function BuilderTab({ parts = [], builds = [] }) {
                 </button>
               </div>
             ))}
-
-            {existingPhotos.length === 0 && photoSlots.length === 0 && (
-              <div className="muted" style={{ fontSize: 12 }}>
-                Kattints a „További kép feltöltése” gombra PC-fotó hozzáadásához.
-              </div>
-            )}
           </div>
 
           <div
@@ -712,18 +837,27 @@ export default function BuilderTab({ parts = [], builds = [] }) {
               background: "rgba(255,255,255,0.03)"
             }}
           >
-            <div className="row">
-              <strong>Bekerülési ár:</strong>
-              <strong style={{ fontSize: 16, color: "#60a5fa" }}>
-                {totalCost.toLocaleString("hu-HU")} Ft
-              </strong>
-            </div>
+            {!demoMode && (
+              <div className="row">
+                <strong>Bekerülési ár:</strong>
+                <strong style={{ fontSize: 16, color: "#60a5fa" }}>
+                  {totalCost.toLocaleString("hu-HU")} Ft
+                </strong>
+              </div>
+            )}
 
             {selectedParts.length > 0 && (
-              <div className="muted" style={{ marginTop: 6, fontSize: 12 }}>
+              <div className="muted" style={{ marginTop: demoMode ? 0 : 6, fontSize: 12 }}>
                 Kiválasztva:{" "}
                 {selectedParts
-                  .map((p) => `${p.name} (${Number(p.purchasePrice || 0).toLocaleString("hu-HU")} Ft)`)
+                  .map((p) => {
+                    const sn = formatSn(p.serialNumber);
+                    const snText = sn ? ` [SN: ${sn}]` : "";
+                    const priceText = demoMode
+                      ? ""
+                      : ` (${Number(p.purchasePrice || 0).toLocaleString("hu-HU")} Ft)`;
+                    return `${p.name}${snText}${priceText}`;
+                  })
                   .join(" • ")}
               </div>
             )}
@@ -784,6 +918,7 @@ export default function BuilderTab({ parts = [], builds = [] }) {
           const isSold = b.status === "Eladva";
           const profit = isSold && sold !== null ? sold - cost : null;
           const buildPhotos = getBuildPhotoList(b);
+          const buildInvoices = getBuildInvoices(b, parts);
 
           return (
             <div
@@ -835,87 +970,152 @@ export default function BuilderTab({ parts = [], builds = [] }) {
                   </div>
                 )}
 
-                <div
-                  style={{
-                    display: "grid",
-                    gridTemplateColumns:
-                      isSold && profit !== null ? "repeat(3, 1fr)" : "repeat(2, 1fr)",
-                    gap: 8,
-                    padding: 10,
-                    borderRadius: 8,
-                    background: "rgba(255, 255, 255, 0.03)",
-                    border: "1px solid var(--border)",
-                    marginBottom: 12
-                  }}
-                >
-                  <div>
-                    <div className="muted" style={{ fontSize: 11 }}>Bekerülés</div>
-                    <strong style={{ fontSize: 13 }}>{cost.toLocaleString("hu-HU")} Ft</strong>
-                  </div>
-
-                  {isSold && sold !== null ? (
-                    <>
-                      <div>
-                        <div className="muted" style={{ fontSize: 11 }}>Eladva</div>
-                        <strong style={{ fontSize: 13, color: "#60a5fa" }}>
-                          {sold.toLocaleString("hu-HU")} Ft
-                        </strong>
-                      </div>
-                      <div>
-                        <div className="muted" style={{ fontSize: 11 }}>Profit</div>
-                        <strong style={{ fontSize: 13 }} className={profit >= 0 ? "green" : "red"}>
-                          {profit >= 0 ? "+" : ""}
-                          {profit.toLocaleString("hu-HU")} Ft
-                        </strong>
-                      </div>
-                    </>
-                  ) : (
+                {!demoMode && (
+                  <div
+                    style={{
+                      display: "grid",
+                      gridTemplateColumns:
+                        isSold && profit !== null ? "repeat(3, 1fr)" : "repeat(2, 1fr)",
+                      gap: 8,
+                      padding: 10,
+                      borderRadius: 8,
+                      background: "rgba(255, 255, 255, 0.03)",
+                      border: "1px solid var(--border)",
+                      marginBottom: 12
+                    }}
+                  >
                     <div>
-                      <div className="muted" style={{ fontSize: 11 }}>Állapot</div>
-                      <strong style={{ fontSize: 13 }}>Eladásra vár</strong>
+                      <div className="muted" style={{ fontSize: 11 }}>Bekerülés</div>
+                      <strong style={{ fontSize: 13 }}>{cost.toLocaleString("hu-HU")} Ft</strong>
                     </div>
-                  )}
-                </div>
+
+                    {isSold && sold !== null ? (
+                      <>
+                        <div>
+                          <div className="muted" style={{ fontSize: 11 }}>Eladva</div>
+                          <strong style={{ fontSize: 13, color: "#60a5fa" }}>
+                            {sold.toLocaleString("hu-HU")} Ft
+                          </strong>
+                        </div>
+                        <div>
+                          <div className="muted" style={{ fontSize: 11 }}>Profit</div>
+                          <strong style={{ fontSize: 13 }} className={profit >= 0 ? "green" : "red"}>
+                            {profit >= 0 ? "+" : ""}
+                            {profit.toLocaleString("hu-HU")} Ft
+                          </strong>
+                        </div>
+                      </>
+                    ) : (
+                      <div>
+                        <div className="muted" style={{ fontSize: 11 }}>Állapot</div>
+                        <strong style={{ fontSize: 13 }}>Eladásra vár</strong>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {demoMode && isSold && sold !== null && (
+                  <div
+                    className="row"
+                    style={{
+                      padding: "8px 10px",
+                      borderRadius: 8,
+                      background: "rgba(255, 255, 255, 0.03)",
+                      border: "1px solid var(--border)",
+                      marginBottom: 12,
+                      fontSize: 13
+                    }}
+                  >
+                    <span className="muted">Eladási ár:</span>
+                    <strong style={{ color: "#60a5fa" }}>{sold.toLocaleString("hu-HU")} Ft</strong>
+                  </div>
+                )}
 
                 {items.length > 0 && (
                   <div style={{ display: "flex", flexDirection: "column" }}>
-                    {items.map((item, idx) => (
-                      <div
-                        key={`${item.id || idx}-${idx}`}
-                        className="row"
-                        style={{
-                          padding: "6px 0",
-                          borderBottom:
-                            idx < items.length - 1 ? "1px solid rgba(255,255,255,0.06)" : "none",
-                          gap: 8
-                        }}
-                      >
-                        <div className="row" style={{ gap: 8, minWidth: 0 }}>
-                          {item.category && (
-                            <span
-                              className="badge badge-indigo"
-                              style={{ fontSize: 11, padding: "2px 7px", flexShrink: 0 }}
-                            >
-                              {item.category}
-                            </span>
-                          )}
-                          <span
-                            style={{ fontSize: 13, overflow: "hidden", textOverflow: "ellipsis" }}
-                          >
-                            {item.name}
-                          </span>
-                        </div>
-                        <span
-                          className="muted"
+                    {items.map((item, idx) => {
+                      const liveSn = partByIdMap.get(item.id)?.serialNumber;
+                      const sn = formatSn(liveSn || item.serialNumber);
+
+                      return (
+                        <div
+                          key={`${item.id || idx}-${idx}`}
+                          className="row"
                           style={{
-                            fontSize: 13,
-                            whiteSpace: "nowrap",
-                            fontVariantNumeric: "tabular-nums"
+                            padding: "6px 0",
+                            borderBottom:
+                              idx < items.length - 1 ? "1px solid rgba(255,255,255,0.06)" : "none",
+                            gap: 8
                           }}
                         >
-                          {Number(item.purchasePrice || 0).toLocaleString("hu-HU")} Ft
-                        </span>
-                      </div>
+                          <div style={{ minWidth: 0 }}>
+                            <div className="row" style={{ gap: 8, justifyContent: "flex-start" }}>
+                              {item.category && (
+                                <span
+                                  className="badge badge-indigo"
+                                  style={{ fontSize: 11, padding: "2px 7px", flexShrink: 0 }}
+                                >
+                                  {item.category}
+                                </span>
+                              )}
+                              <span
+                                style={{ fontSize: 13, overflow: "hidden", textOverflow: "ellipsis" }}
+                              >
+                                {item.name}
+                              </span>
+                            </div>
+                            {sn && (
+                              <div className="muted" style={{ fontSize: 11, marginTop: 2 }}>
+                                SN: <strong>{sn}</strong>
+                              </div>
+                            )}
+                          </div>
+
+                          {!demoMode && (
+                            <span
+                              className="muted"
+                              style={{
+                                fontSize: 13,
+                                whiteSpace: "nowrap",
+                                fontVariantNumeric: "tabular-nums"
+                              }}
+                            >
+                              {Number(item.purchasePrice || 0).toLocaleString("hu-HU")} Ft
+                            </span>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {buildInvoices.length > 0 && (
+                  <div
+                    style={{
+                      marginTop: 10,
+                      paddingTop: 8,
+                      borderTop: "1px solid rgba(255,255,255,0.06)",
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: 4
+                    }}
+                  >
+                    {buildInvoices.map((inv) => (
+                      <a
+                        key={inv.id}
+                        href={inv.url}
+                        target="_blank"
+                        rel="noreferrer"
+                        style={{
+                          color: "#fb923c",
+                          fontSize: 12,
+                          display: "inline-flex",
+                          alignItems: "center",
+                          gap: 5
+                        }}
+                      >
+                        <FileText size={13} /> Számla: {inv.label}
+                      </a>
                     ))}
                   </div>
                 )}
@@ -989,8 +1189,12 @@ export default function BuilderTab({ parts = [], builds = [] }) {
             </div>
 
             <div className="muted" style={{ marginBottom: 12, fontSize: 13 }}>
-              Gép: <strong>{sellModalBuild.name}</strong> • Bekerülés:{" "}
-              <strong>{modalCost.toLocaleString("hu-HU")} Ft</strong>
+              Gép: <strong>{sellModalBuild.name}</strong>
+              {!demoMode && (
+                <>
+                  {" "}• Bekerülés: <strong>{modalCost.toLocaleString("hu-HU")} Ft</strong>
+                </>
+              )}
             </div>
 
             <div className="muted" style={{ fontSize: 12, marginBottom: 4 }}>
@@ -1005,7 +1209,7 @@ export default function BuilderTab({ parts = [], builds = [] }) {
               required
             />
 
-            {modalPreviewProfit !== null && (
+            {!demoMode && modalPreviewProfit !== null && (
               <div className="row" style={{ marginTop: 10, fontSize: 13 }}>
                 <span className="muted">Várható profit:</span>
                 <strong className={modalPreviewProfit >= 0 ? "green" : "red"}>
@@ -1080,7 +1284,7 @@ export default function BuilderTab({ parts = [], builds = [] }) {
             <div style={{ fontSize: 13, lineHeight: 1.5 }}>
               Biztosan törlöd ezt a gépet: <strong>{deleteModalBuild.name}</strong>?
               <div className="muted" style={{ marginTop: 6, fontSize: 12 }}>
-                A beépített alkatrészei automatikusan visszakerülnek a készletbe.
+                A beépített alkatrészei visszakerülnek a készletbe, a gép képei pedig törlődnek.
               </div>
             </div>
 

@@ -1,17 +1,16 @@
 rules_version = '2';
 service firebase.storage {
   match /b/{bucket}/o {
-    function isAuthorizedOwner() {
+    function isAllowedUser() {
       return request.auth != null &&
-             request.auth.token.email in [
-               "fabianbal500@gmail.com",
-               "beastmaster0626@gmail.com"
-             ];
+        request.auth.token.email in [
+          "fabianbal500@gmail.com",
+          "beastmaster0626@gmail.com"
+        ];
     }
 
     match /{allPaths=**} {
-      allow read: if isAuthorizedOwner();
-      allow write: if isAuthorizedOwner() && request.resource.size < 15 * 1024 * 1024;
+      allow read, write, delete: if isAllowedUser();
     }
   }
 }
